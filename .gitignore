@@ -1,0 +1,15 @@
+# Виртуальное окружение и кэш Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Секреты и состояние
+.env
+session/
+data/
+*.session
+*.session-journal
+
+# Артефакты разработки
+filter.json
