@@ -1,9 +1,9 @@
 """
-Настройки бота.
+Конфигурация бота.
 
-Все параметры берутся из `.env`. Секреты в коде не хранятся и в логи не попадают.
+Все секреты и параметры берутся из переменных окружения (.env).
+Ничего не хардкодится в коде, ничего не логируется.
 """
-
 from __future__ import annotations
 
 import os
@@ -11,6 +11,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+# Корень проекта (один уровень выше пакета bot/)
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 load_dotenv(BASE_DIR / ".env")
@@ -22,79 +23,78 @@ def _env_int(name: str, default: str) -> int:
 
 
 def _env_path(name: str, default: str) -> Path:
-    path = Path(os.getenv(name, default))
-    return path if path.is_absolute() else BASE_DIR / path
+    value = os.getenv(name, default)
+    path = Path(value)
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    return path
 
 
-# Telegram (userbot)
+# --- Telegram (userbot) ---
 TG_API_ID: int = _env_int("TG_API_ID", "0")
 TG_API_HASH: str = os.getenv("TG_API_HASH", "")
 TG_PHONE: str = os.getenv("TG_PHONE", "")
 TG_SESSION_PATH: Path = _env_path("TG_SESSION_PATH", "session/userbot")
 
-# Получатели уведомлений.
-# Формат: RECIPIENTS=id:username,id:username,...
-# username можно опустить: 1234567890,9876543210:someone
-# id — числовой Telegram user id (узнать через @userinfobot).
-def _parse_recipients(raw: str) -> list[tuple[int, str]]:
-    result = []
-    for part in raw.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        bits = part.split(":", 1)
-        uid_str = bits[0].strip()
-        if not uid_str.isdigit():
-            continue
-        uname = bits[1].strip() if len(bits) > 1 else ""
-        result.append((int(uid_str), uname))
-    return result
+# --- Получатели результатов (жёстко ограничено) ---
+# ID используются для идентификации/исключения из сканирования.
+# username — для надёжного резолва entity (Telethon не может отправить
+# сообщение по "голому" user_id, если сущность ещё не закэширована, а
+# username резолвится через Telegram напрямую даже без предыдущих чатов).
+RECIPIENT_1_ID: int = _env_int("RECIPIENT_1_ID", "7594226385")
+RECIPIENT_2_ID: int = _env_int("RECIPIENT_2_ID", "8233869344")
+RECIPIENT_1_USERNAME: str = os.getenv("RECIPIENT_1_USERNAME", "ethon_mils")
+RECIPIENT_2_USERNAME: str = os.getenv("RECIPIENT_2_USERNAME", "teddy_ga")
 
-RECIPIENTS_MAP: list[tuple[int, str]] = _parse_recipients(os.getenv("RECIPIENTS", ""))
-RECIPIENTS: list[int] = [uid for uid, _ in RECIPIENTS_MAP if uid]
+RECIPIENTS: list[int] = [RECIPIENT_1_ID, RECIPIENT_2_ID]
 
-# Свои/служебные аккаунты — исключаются из сканирования диалогов.
-EXCLUDED_USER_IDS: set[int] = set(RECIPIENTS)
+# (id, username) пары — username используется как основной способ резолва.
+RECIPIENT_TARGETS: list[tuple[int, str]] = [
+    (RECIPIENT_1_ID, RECIPIENT_1_USERNAME),
+    (RECIPIENT_2_ID, RECIPIENT_2_USERNAME),
+]
 
-# Режим работы
-POLL_INTERVAL: int = _env_int("POLL_INTERVAL", "1800")  # 30 минут
-HISTORY_HOURS: int = _env_int("HISTORY_HOURS", "48")
+# --- Исключённые из сканирования пользователи (свои/служебные аккаунты) ---
+EXCLUDED_USER_IDS: set[int] = {RECIPIENT_1_ID, RECIPIENT_2_ID}
+
+# --- Режим работы ---
+POLL_INTERVAL_SECONDS: int = _env_int("POLL_INTERVAL_SECONDS", "1800")  # 30 минут
+HISTORY_DEPTH_HOURS: int = _env_int("HISTORY_DEPTH_HOURS", "48")
 
 # Лимит сообщений за проход на чат, если по диалогу ещё нет отметки
 # last_message_id (первый проход / исторический бэкап).
-HISTORY_MSG_LIMIT: int = _env_int("HISTORY_MSG_LIMIT", "3000")
+HISTORY_MAX_MESSAGES_PER_CHAT: int = _env_int("HISTORY_MAX_MESSAGES_PER_CHAT", "3000")
 
-# Лимит сообщений на чат при обычной проверке (новых обычно мало).
-INC_MSG_LIMIT: int = _env_int("INC_MSG_LIMIT", "500")
+# Лимит сообщений за проход на чат, если last_message_id уже известен
+# (инкрементальный скан — обычно новых сообщений мало).
+INCREMENTAL_MAX_MESSAGES_PER_CHAT: int = _env_int("INCREMENTAL_MAX_MESSAGES_PER_CHAT", "500")
 
 # Через сколько минут повторять попытку классификации для сообщений,
-# на которых AI временно упал (status="ai_failed").
-AI_RETRY_MINS: int = _env_int("AI_RETRY_MINS", "30")
+# на которых AI временно упал (ai_failed).
+AI_RETRY_AFTER_MINUTES: int = _env_int("AI_RETRY_AFTER_MINUTES", "30")
 
-# БД
+# --- База данных ---
 DB_PATH: Path = _env_path("DB_PATH", "data/processed.sqlite3")
 
-# OpenRouter
-OR_KEY: str = os.getenv("OR_KEY", "")
-OR_URL: str = os.getenv("OR_URL", "https://openrouter.ai/api/v1/chat/completions")
-OR_TIMEOUT: int = _env_int("OR_TIMEOUT", "300")  # 5 минут
-
-# Каскад моделей, перебираются по порядку до первого валидного ответа.
-OR_MODELS: list[str] = [
+# --- OpenRouter ---
+OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "")
+OPENROUTER_URL: str = os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions")
+OPENROUTER_MODELS: list[str] = [
     "nvidia/nemotron-3-super-120b-a12b:free",
     "google/gemma-4-31b-it:free",
     "openai/gpt-oss-120b:free",
 ]
+OPENROUTER_TIMEOUT_SECONDS: int = _env_int("OPENROUTER_TIMEOUT_SECONDS", "300")  # 5 минут
 
-# Ollama (локальный fallback, если OpenRouter полностью недоступен)
+# --- Ollama (fallback, локальный каскад) ---
 OLLAMA_URL: str = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
+# Порядок: сначала главная модель без цензуры, затем второстепенная с цензурой.
 OLLAMA_MODELS: list[str] = [
-    model
-    for model in (os.getenv("OLLAMA_MODEL_PRIMARY", ""), os.getenv("OLLAMA_MODEL_SECONDARY", ""))
-    if model
+    os.getenv("OLLAMA_MODEL_PRIMARY", "gsex-12:latest"),
+    os.getenv("OLLAMA_MODEL_SECONDARY", "gemma4:12b"),
 ]
 
-# Ключевые слова темы (вакансии deck cadet / палубный кадет)
+# --- Ключевые слова темы (триггеры вакансий deck cadet) ---
 TOPIC_KEYWORDS: list[str] = [
     "deck cadet",
     "deck-cadet",
@@ -145,7 +145,7 @@ TOPIC_KEYWORDS: list[str] = [
     "кадет",
 ]
 
-# Стоп-слова (признаки соискателя)
+# --- Стоп-слова (признаки соискателя) ---
 JOBSEEKER_KEYWORDS: list[str] = [
     "ищу работу",
     "ищу место",
@@ -189,7 +189,7 @@ JOBSEEKER_KEYWORDS: list[str] = [
     "курсант",
 ]
 
-# Слова-признаки работодателя
+# --- Слова-признаки работодателя ---
 EMPLOYER_KEYWORDS: list[str] = [
     "требуется",
     "требуются",

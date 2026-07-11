@@ -1,16 +1,12 @@
 """
-SQLite-хранилище обработанных сообщений и вакансий.
+Хранилище обработанных сообщений (SQLite).
 
-Связка (channel_id, message_id) защищает от повторной обработки.
-Вакансии хранятся отдельно с fingerprint по тексту — защита от дублей при репостах.
-Команда /cover работает через get_vacancy() по vacancy_id из дайджеста.
+Защита от повторной обработки: пара (channel_id, message_id) — первичный
+ключ. Повторный вызов mark_processed просто перезаписывает статус/категорию.
 """
-
 from __future__ import annotations
 
 import datetime
-import hashlib
-import re
 import sqlite3
 from contextlib import contextmanager
 from typing import Iterator, Optional
@@ -32,27 +28,6 @@ CREATE TABLE IF NOT EXISTS dialog_state (
     last_message_id  INTEGER NOT NULL,
     updated_at       TEXT    NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS vacancies (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    fingerprint        TEXT    NOT NULL UNIQUE,
-    source_channel_id  INTEGER NOT NULL,
-    source_message_id  INTEGER NOT NULL,
-    channel_title      TEXT    NOT NULL,
-    role               TEXT    NOT NULL,
-    summary            TEXT    NOT NULL,
-    cadet_salary       TEXT    NOT NULL,
-    conditions         TEXT    NOT NULL,
-    message_date       TEXT,
-    link               TEXT    NOT NULL,
-    confidence         TEXT    NOT NULL,
-    category           TEXT    NOT NULL,
-    created_at         TEXT    NOT NULL,
-    updated_at         TEXT    NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_vacancies_source
-    ON vacancies(source_channel_id, source_message_id);
 """
 
 
@@ -66,7 +41,6 @@ def init_db() -> None:
 @contextmanager
 def _connect() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(config.DB_PATH)
-    conn.row_factory = sqlite3.Row
     try:
         yield conn
     finally:
@@ -74,10 +48,16 @@ def _connect() -> Iterator[sqlite3.Connection]:
 
 
 def is_processed(channel_id: int, message_id: int) -> bool:
-    # ai_failed — не финальный статус, повторяем через AI_RETRY_MINS
+    """
+    Сообщение считается обработанным, если оно есть в БД со статусом
+    'processed' или 'filtered'. Сообщения со статусом 'ai_failed' НЕ
+    считаются окончательно обработанными до истечения AI_RETRY_AFTER_MINUTES
+    — для них допускается повторная попытка классификации.
+    """
     with _connect() as conn:
         cur = conn.execute(
-            "SELECT status, processed_at FROM processed_messages WHERE channel_id = ? AND message_id = ?",
+            "SELECT status, processed_at FROM processed_messages "
+            "WHERE channel_id = ? AND message_id = ?",
             (channel_id, message_id),
         )
         row = cur.fetchone()
@@ -85,17 +65,18 @@ def is_processed(channel_id: int, message_id: int) -> bool:
     if row is None:
         return False
 
-    status, processed_at = row["status"], row["processed_at"]
+    status, processed_at = row
     if status != "ai_failed":
         return True
 
+    # ai_failed: считаем обработанным только если retry-окно ещё не истекло
     try:
-        processed_ts = datetime.datetime.fromisoformat(processed_at)
+        ts = datetime.datetime.fromisoformat(processed_at)
     except ValueError:
         return False
 
-    elapsed = datetime.datetime.now(datetime.timezone.utc) - processed_ts
-    return elapsed < datetime.timedelta(minutes=config.AI_RETRY_MINS)
+    elapsed = datetime.datetime.now(datetime.timezone.utc) - ts
+    return elapsed < datetime.timedelta(minutes=config.AI_RETRY_AFTER_MINUTES)
 
 
 def mark_processed(
@@ -111,28 +92,24 @@ def mark_processed(
                 (channel_id, message_id, processed_at, status, category)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (
-                channel_id,
-                message_id,
-                datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                status,
-                category,
-            ),
+            (channel_id, message_id, datetime.datetime.now(datetime.timezone.utc).isoformat(), status, category),
         )
         conn.commit()
 
 
 def get_last_message_id(channel_id: int) -> Optional[int]:
+    """Последний обработанный message_id для диалога (для инкрементального скана)."""
     with _connect() as conn:
         cur = conn.execute(
             "SELECT last_message_id FROM dialog_state WHERE channel_id = ?",
             (channel_id,),
         )
         row = cur.fetchone()
-        return row["last_message_id"] if row else None
+        return row[0] if row else None
 
 
 def set_last_message_id(channel_id: int, message_id: int) -> None:
+    """Запоминает максимальный увиденный message_id для диалога."""
     with _connect() as conn:
         conn.execute(
             """
@@ -145,93 +122,3 @@ def set_last_message_id(channel_id: int, message_id: int) -> None:
             (channel_id, message_id, datetime.datetime.now(datetime.timezone.utc).isoformat()),
         )
         conn.commit()
-
-
-def _normalize_text(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "")).strip().lower()
-
-
-def _fingerprint(source_text: str) -> str:
-    # sha256 по нормализованному тексту — репосты дают тот же хэш
-    payload = _normalize_text(source_text).encode("utf-8", errors="ignore")
-    return hashlib.sha256(payload).hexdigest()
-
-
-def upsert_vacancy(
-    *,
-    source_channel_id: int,
-    source_message_id: int,
-    source_text: str,
-    channel_title: str,
-    role: str,
-    summary: str,
-    cadet_salary: str,
-    conditions: str,
-    message_date: Optional[datetime.datetime],
-    link: str,
-    confidence: str,
-    category: str,
-) -> int:
-    fp = _fingerprint(source_text)
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    msg_date = message_date.isoformat() if message_date else None
-
-    with _connect() as conn:
-        cur = conn.execute("SELECT id FROM vacancies WHERE fingerprint = ?", (fp,))
-        row = cur.fetchone()
-
-        if row is not None:
-            vid = int(row["id"])
-            conn.execute(
-                """
-                UPDATE vacancies SET
-                    updated_at = ?,
-                    channel_title = ?,
-                    role = ?,
-                    summary = ?,
-                    cadet_salary = ?,
-                    conditions = ?,
-                    message_date = ?,
-                    link = ?,
-                    confidence = ?,
-                    category = ?,
-                    source_channel_id = ?,
-                    source_message_id = ?
-                WHERE id = ?
-                """,
-                (now, channel_title, role, summary, cadet_salary, conditions,
-                 msg_date, link, confidence, category, source_channel_id, source_message_id, vid),
-            )
-            conn.commit()
-            return vid
-
-        cur = conn.execute(
-            """
-            INSERT INTO vacancies (
-                fingerprint, source_channel_id, source_message_id, channel_title,
-                role, summary, cadet_salary, conditions, message_date, link,
-                confidence, category, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (fp, source_channel_id, source_message_id, channel_title,
-             role, summary, cadet_salary, conditions, msg_date, link,
-             confidence, category, now, now),
-        )
-        conn.commit()
-        return int(cur.lastrowid)
-
-
-def get_vacancy(vacancy_id: int) -> Optional[dict]:
-    with _connect() as conn:
-        cur = conn.execute(
-            """
-            SELECT id, source_channel_id, source_message_id, channel_title, role,
-                   summary, cadet_salary, conditions, message_date, link,
-                   confidence, category, created_at, updated_at
-            FROM vacancies
-            WHERE id = ?
-            """,
-            (vacancy_id,),
-        )
-        row = cur.fetchone()
-    return dict(row) if row is not None else None

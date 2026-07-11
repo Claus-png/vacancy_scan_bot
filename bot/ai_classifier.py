@@ -1,15 +1,11 @@
 """
-AI-классификация постов и генерация сопроводительных писем.
-
-Каскад: сначала бесплатные модели OpenRouter по порядку,
-при любом сбое — следующая. Если OpenRouter полностью лёг — Ollama.
+AI-классификация: каскад моделей OpenRouter с fallback на локальные Ollama (Асинхронная версия).
 """
-
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 import httpx
 
@@ -36,8 +32,6 @@ open position), указана должность (deck cadet, палубный 
 контакты).
 6. Жёсткое правило: если в посте человек ищет работу для себя — это всегда \
 category = "candidate", никогда не "vacancy", независимо от других признаков.
-7. ВАЖНО: Если ищут Engine Cadet, Electrical Cadet, Motorman, Wiper, Cook — \
-это ВСЕГДА category = "irrelevant". Тебе нужны ТОЛЬКО палубные кадеты (Deck Cadet).
 
 Правила извлечения полей "role", "cadet_salary" и "conditions" (ОЧЕНЬ ВАЖНО):
 
@@ -89,45 +83,35 @@ category = "candidate", никогда не "vacancy", независимо от
   "confidence": "высокая" | "средняя" | "низкая",
   "reason": "короткое объяснение на русском",
   "role": "конкретная должность кадета, без мусора",
-  "summary": "краткая суть поста на русском, 1-2 предложения строго в одну строку без переносов (\n)",
+  "summary": "краткая суть поста на русском, 1-2 предложения, без markdown",
   "cadet_salary": "зарплата именно кадета, например '500 $', или '' если не указана",
   "conditions": "чистый список условий по строкам, без markdown и мусора, без зарплат других должностей"
 }
 """
 
-COVER_PROMPT = """Ты — кандидат на морскую вакансию.
-Твоя задача — написать короткое сообщение в мессенджер (крюингу или судовладельцу) для отклика на вакансию.
-
-Правила:
-- Пиши от первого лица. Тон: живой, уверенный, спокойный.
-- Это сообщение в Telegram/WhatsApp, а не официальное письмо в госдуму. Никакого канцелярита, сложных деепричастных оборотов и фраз вроде "Я обладаю всеми необходимыми навыками" или "Спешу откликнуться".
-- Письмо должно быть коротким: поздоровался, назвал вакансию, коротко обозначил интерес и готовность выслать CV/документы. Максимум 3-4 предложения.
-- Никаких списков, markdown-разметки (*, **), хэштегов и эмодзи (максимум один 🤝 в конце, если уместно).
-- Не выдумывай опыт, сертификаты или возраст. Оперируй только нейтральными фактами.
-
-Пример хорошего вайба:
-"Добрый день! Увидел вакансию палубного кадета на [Тип судна]. Готов рассмотреть предложение и выслать документы. Подскажите, куда лучше направить анкету?"
-
-Верни ТОЛЬКО текст самого сообщения, без кавычек и вводных слов.
-"""
-
 _REQUIRED_FIELDS = {
-    "is_vacancy", "category", "confidence", "reason",
-    "role", "summary", "cadet_salary", "conditions",
+    "is_vacancy",
+    "category",
+    "confidence",
+    "reason",
+    "role",
+    "summary",
+    "cadet_salary",
+    "conditions",
 }
 _VALID_CATEGORIES = {"vacancy", "candidate", "irrelevant", "uncertain"}
 
 
-def _user_prompt(text: str, channel_title: str) -> str:
+def _build_user_prompt(text: str, channel_title: str) -> str:
     return f"Канал: {channel_title}\n\nТекст сообщения:\n{text}"
 
 
 def _extract_json(raw: str) -> Optional[dict[str, Any]]:
-    raw = (raw or "").strip()
-    if not raw:
+    """Пытается распарсить JSON, в том числе обёрнутый в markdown-кодблок."""
+    if not raw or not raw.strip():
         return None
 
-    # модели иногда оборачивают ответ в ```json
+    raw = raw.strip()
     if raw.startswith("```"):
         raw = raw.strip("`")
         if raw[:4].lower() == "json":
@@ -139,19 +123,17 @@ def _extract_json(raw: str) -> Optional[dict[str, Any]]:
     except (json.JSONDecodeError, ValueError):
         pass
 
-    # последний шанс — вырезаем первый {...}
     start, end = raw.find("{"), raw.rfind("}")
     if start != -1 and end > start:
         try:
             return json.loads(raw[start:end + 1])
         except (json.JSONDecodeError, ValueError):
-            pass
+            return None
 
     return None
 
 
-def _validate_classification(content: str) -> Optional[dict[str, Any]]:
-    data = _extract_json(content)
+def _validate_result(data: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     if not isinstance(data, dict):
         return None
     if not _REQUIRED_FIELDS.issubset(data.keys()):
@@ -161,162 +143,113 @@ def _validate_classification(content: str) -> Optional[dict[str, Any]]:
     return data
 
 
-def _validate_text(content: str) -> Optional[str]:
-    text = content.strip()
-    return text or None
-
-
-def _call_openrouter(model: str, system: str, user: str, temperature: float) -> Optional[str]:
-    if not config.OR_KEY:
-        logger.warning("OR_KEY не задан — пропускаем модель %s", model)
+async def _call_openrouter(client: httpx.AsyncClient, model: str, text: str, channel_title: str) -> Optional[dict[str, Any]]:
+    if not config.OPENROUTER_API_KEY:
+        logger.warning("OPENROUTER_API_KEY не задан — пропускаем модель %s", model)
         return None
+
+    headers = {
+        "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": _build_user_prompt(text, channel_title)},
+        ],
+        "temperature": 0.1,
+    }
 
     try:
-        resp = httpx.post(
-            config.OR_URL,
-            headers={
-                "Authorization": f"Bearer {config.OR_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "temperature": temperature,
-            },
-            timeout=config.OR_TIMEOUT,
+        # Используем асинхронный await-вызов
+        resp = await client.post(
+            config.OPENROUTER_URL,
+            headers=headers,
+            json=payload,
+            timeout=config.OPENROUTER_TIMEOUT_SECONDS,
         )
     except httpx.TimeoutException:
-        logger.warning("OpenRouter: таймаут (%s)", model)
+        logger.warning("OpenRouter timeout: модель %s", model)
         return None
     except httpx.RequestError as exc:
-        logger.warning("OpenRouter: сетевая ошибка (%s): %s", model, exc)
+        logger.warning("OpenRouter сетевая ошибка (%s): %s", model, exc)
         return None
 
     if resp.status_code == 429:
-        logger.warning("OpenRouter: rate limit для %s", model)
+        logger.warning("OpenRouter 429 (rate limit): модель %s", model)
+        return None
+    if resp.status_code >= 500:
+        logger.warning("OpenRouter %s: модель %s", resp.status_code, model)
         return None
     if resp.status_code != 200:
-        logger.warning("OpenRouter: код %s от %s", resp.status_code, model)
+        logger.warning("OpenRouter неожиданный код %s: модель %s", resp.status_code, model)
         return None
 
     try:
-        content = resp.json()["choices"][0]["message"]["content"]
-    except (json.JSONDecodeError, KeyError, IndexError, TypeError):
-        logger.warning("OpenRouter: битый ответ от %s", model)
+        data = resp.json()
+        content = data["choices"][0]["message"]["content"]
+    except (json.JSONDecodeError, ValueError, KeyError, IndexError, TypeError):
+        logger.warning("OpenRouter: неожиданный/битый ответ от модели %s", model)
         return None
 
-    return content if content and content.strip() else None
+    if not content or not content.strip():
+        logger.warning("OpenRouter: пустой ответ от модели %s", model)
+        return None
+
+    return _validate_result(_extract_json(content))
 
 
-def _call_ollama(model: str, system: str, user: str) -> Optional[str]:
+async def _call_ollama(client: httpx.AsyncClient, model: str, text: str, channel_title: str) -> Optional[dict[str, Any]]:
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": _build_user_prompt(text, channel_title)},
+        ],
+        "stream": False,
+    }
+
     try:
-        resp = httpx.post(
-            config.OLLAMA_URL,
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "stream": False,
-            },
-            timeout=None,  # локальная, таймаут не нужен
-        )
+        # Используем асинхронный await-вызов без таймаута
+        resp = await client.post(config.OLLAMA_URL, json=payload, timeout=None)
     except httpx.RequestError as exc:
         logger.error("Ollama (%s) недоступна: %s", model, exc)
         return None
 
     if resp.status_code != 200:
-        logger.error("Ollama (%s): код %s", model, resp.status_code)
+        logger.error("Ollama (%s) неожиданный код %s", model, resp.status_code)
         return None
 
     try:
-        content = resp.json()["message"]["content"]
-    except (json.JSONDecodeError, KeyError, TypeError):
-        logger.error("Ollama (%s): неожиданный формат ответа", model)
+        data = resp.json()
+        content = data["message"]["content"]
+    except (json.JSONDecodeError, ValueError, KeyError, TypeError):
+        logger.error("Ollama (%s): неожиданный/битый формат ответа", model)
         return None
 
-    return content if content and content.strip() else None
+    return _validate_result(_extract_json(content))
 
 
-def _cascade(
-    system: str,
-    user: str,
-    validate: Callable[[str], Optional[Any]],
-    *,
-    temperature: float,
-    label: str,
-) -> Optional[Any]:
-    """Перебирает OpenRouter-модели, потом Ollama — берём первый валидный ответ."""
-    for model in config.OR_MODELS:
-        logger.info("%s: пробуем %s", label, model)
-        raw = _call_openrouter(model, system, user, temperature)
-        if raw is None:
-            continue
-        result = validate(raw)
-        if result is not None:
-            return result
-        logger.info("%s: %s — невалидный ответ, идём дальше", label, model)
+async def classify_message(text: str, channel_title: str) -> Optional[dict[str, Any]]:
+    """
+    Прогоняет текст через каскад моделей OpenRouter, при полном провале — Ollama.
+    """
+    # Создаем единую асинхронную сессию на один проход классификации
+    async with httpx.AsyncClient() as client:
+        for model in config.OPENROUTER_MODELS:
+            logger.info("Классификация: пробуем OpenRouter %s", model)
+            result = await _call_openrouter(client, model, text, channel_title)
+            if result is not None:
+                return result
+            logger.info("Модель %s не дала результат, переходим к следующей", model)
 
-    for model in config.OLLAMA_MODELS:
-        logger.info("%s: OpenRouter недоступен, fallback на Ollama (%s)", label, model)
-        raw = _call_ollama(model, system, user)
-        if raw is None:
-            continue
-        result = validate(raw)
-        if result is not None:
-            return result
-        logger.info("%s: Ollama %s — невалидный ответ", label, model)
+        for model in config.OLLAMA_MODELS:
+            logger.info("OpenRouter недоступен, fallback на Ollama (%s)", model)
+            result = await _call_ollama(client, model, text, channel_title)
+            if result is not None:
+                return result
+            logger.info("Ollama-модель %s не дала результат, переходим к следующей", model)
 
+    logger.error("Полный провал классификации (все модели OpenRouter + Ollama)")
     return None
-
-
-def classify_message(text: str, channel_title: str) -> Optional[dict[str, Any]]:
-    """None — все модели упали или дали мусор."""
-    result = _cascade(
-        SYSTEM_PROMPT,
-        _user_prompt(text, channel_title),
-        _validate_classification,
-        temperature=0.1,
-        label="Классификация",
-    )
-    if result is None:
-        logger.error("Полный провал классификации (все модели)")
-    return result
-
-
-def _cover_prompt(vacancy: dict[str, Any]) -> str:
-    lines = [
-        f"ID вакансии: {vacancy.get('id')}",
-        f"Канал: {vacancy.get('channel_title', '—')}",
-        f"Должность: {vacancy.get('role', '—')}",
-        f"Краткая суть: {vacancy.get('summary', '—')}",
-    ]
-
-    salary = (vacancy.get("cadet_salary") or "").strip()
-    if salary:
-        lines.append(f"Зарплата кадета: {salary}")
-
-    conditions = (vacancy.get("conditions") or "").strip()
-    if conditions:
-        lines.append("Условия:")
-        lines.append(conditions)
-
-    link = (vacancy.get("link") or "").strip()
-    if link:
-        lines.append(f"Ссылка: {link}")
-
-    return "\n".join(lines)
-
-
-def generate_cover_letter(vacancy: dict[str, Any]) -> Optional[str]:
-    return _cascade(
-        COVER_PROMPT,
-        _cover_prompt(vacancy),
-        _validate_text,
-        temperature=0.4,
-        label="Cover letter",
-    )
