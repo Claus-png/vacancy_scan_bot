@@ -1,22 +1,7 @@
-"""
-Форматирование уведомлений для отправки получателям.
-
-Каждая найденная вакансия превращается в компактный, читаемый блок
-(format_vacancy_block). Несколько блоков объединяются в одно сообщение
-Telegram через build_digest_messages — так получатель видит сразу
-пачку из нескольких вакансий (по умолчанию до BATCH_SIZE штук) вместо
-потока отдельных сообщений.
-
-ВАЖНО: сообщения отправляются как ПЛОСКИЙ ТЕКСТ (parse_mode=None в
-main.py). Исходные посты в каналах часто содержат markdown-подобные
-символы (*, _, `, []), которые ломают парсер Telegram Markdown при
-полу-экранировании. Поэтому здесь не используется ни Markdown, ни HTML —
-только эмодзи-разметка и обычные строки/ссылки. "conditions" приходит из
-AI уже очищенным от мусора исходного поста (см. ai_classifier.py).
-"""
 from __future__ import annotations
 
 import datetime
+import html
 from dataclasses import dataclass
 from typing import Optional
 
@@ -53,70 +38,81 @@ class VacancyItem:
     category: str
 
 
+def _e(text: str) -> str:
+    """HTML-escape строки."""
+    return html.escape(text or "")
+
+
 def _normalize_confidence(confidence: str) -> str:
-    return _CONFIDENCE_MAP.get((confidence or "").strip().lower(), f"⚪ {confidence or 'неизвестно'}")
-
-
-def _clean(text: str) -> str:
-    """Сжимает повторяющиеся пробелы/переводы строк, обрезает по длине."""
-    if not text:
-        return "—"
-    lines = [" ".join(line.split()) for line in text.splitlines()]
-    lines = [line for line in lines if line]
-    cleaned = "\n".join(lines)
-    if len(cleaned) > _CONDITIONS_MAX_LEN:
-        cleaned = cleaned[:_CONDITIONS_MAX_LEN].rstrip() + "…"
-    return cleaned or "—"
+    return _CONFIDENCE_MAP.get((confidence or "").strip().lower(), f"⚪ {_e(confidence or 'неизвестно')}")
 
 
 def _clean_inline(text: str) -> str:
+    """Убирает множественные пробелы, возвращает —  если пусто."""
     text = " ".join((text or "").split())
     return text or "—"
 
 
+def _clean_conditions(text: str) -> str:
+    """
+    Нормализует многострочные условия от AI:
+    - убирает пустые строки
+    - обрезает каждую строку
+    - ограничивает общую длину
+    """
+    if not text:
+        return "—"
+    lines = [" ".join(ln.split()) for ln in text.splitlines()]
+    lines = [ln for ln in lines if ln]
+    result = "\n".join(lines)
+    if len(result) > _CONDITIONS_MAX_LEN:
+        result = result[:_CONDITIONS_MAX_LEN].rstrip() + "…"
+    return result or "—"
+
+
 def format_vacancy_block(item: VacancyItem) -> str:
     """
-    Один блок вакансии (плоский текст, без markdown):
+    Один блок вакансии в HTML-форматировании:
 
-    📢 Канал
-    🧑‍✈️ Должность: ...
-    📝 Суть: ...
-    📋 Условия:
-      ...
-    🕒 Дата: ...
-    🔗 Ссылка: ...
-    🎯 Уверенность: ...
+    📢 <b>Канал</b>
+    🧑‍✈️ <b>Должность:</b> ...
+    💰 <b>Зарплата кадета:</b> ...   (только если указана)
+    📝 <b>Суть:</b> ...
+    📋 <b>Условия:</b>
+    ...условия построчно...
+    🕒 <b>Дата:</b> ...
+    🔗 <b>Ссылка:</b> <a href="...">открыть</a>
+    🎯 <b>Уверенность:</b> ...
     """
     date_str = item.message_date.strftime("%Y-%m-%d %H:%M") if item.message_date else "неизвестно"
-    conditions = _clean(item.conditions)
-    salary = _clean_inline(item.cadet_salary) if item.cadet_salary and item.cadet_salary.strip() else None
+    conditions = _clean_conditions(item.conditions)
+    salary = _clean_inline(item.cadet_salary)
 
     lines = [
-        f"📢 {_clean_inline(item.channel_title)}",
-        f"🧑‍✈️ Должность: {_clean_inline(item.role)}",
+        f"📢 <b>{_e(_clean_inline(item.channel_title))}</b>",
+        f"🧑‍✈️ <b>Должность:</b> {_e(_clean_inline(item.role))}",
     ]
 
-    if salary:
-        lines.append(f"💰 Зарплата кадета: {salary}")
+    if salary and salary != "—":
+        lines.append(f"💰 <b>Зарплата кадета:</b> {_e(salary)}")
 
     lines += [
-        f"📝 Суть: {_clean_inline(item.summary)}",
-        "📋 Условия:",
-        conditions,
-        f"🕒 Дата: {date_str}",
-        f"🔗 Ссылка: {item.link}",
-        f"🎯 Уверенность: {_normalize_confidence(item.confidence)}",
+        f"📝 <b>Суть:</b> {_e(_clean_inline(item.summary))}",
+        f"📋 <b>Условия:</b>\n{_e(conditions)}",
+        f"🕒 <b>Дата:</b> {date_str}",
+        f"🔗 <b>Ссылка:</b> <a href=\"{_e(item.link)}\">открыть</a>",
+        f"🎯 <b>Уверенность:</b> {_normalize_confidence(item.confidence)}",
     ]
 
     if item.category == "uncertain":
-        lines.append("⚠️ Сомнительно — нужна ручная проверка")
+        lines.append("⚠️ <i>Сомнительно — нужна ручная проверка</i>")
 
     return "\n".join(lines)
 
 
 def build_digest_messages(items: list[VacancyItem], batch_size: int = BATCH_SIZE) -> list[str]:
     """
-    Собирает список готовых текстов сообщений из вакансий.
+    Собирает список готовых HTML-текстов сообщений из вакансий.
 
     Вакансии группируются по batch_size штук на сообщение, блоки внутри
     сообщения разделяются горизонтальной чертой. Если батч превышает
@@ -156,9 +152,9 @@ def build_digest_messages(items: list[VacancyItem], batch_size: int = BATCH_SIZE
     total = len(items)
     for i, msg in enumerate(messages, start=1):
         if len(messages) > 1:
-            header = f"🚢 Новые вакансии ({i}/{len(messages)}, всего {total})\n\n"
+            header = f"🚢 <b>Новые вакансии</b> ({i}/{len(messages)}, всего {total})\n\n"
         else:
-            header = f"🚢 Новые вакансии ({total})\n\n"
+            header = f"🚢 <b>Новые вакансии</b> ({total})\n\n"
         messages[i - 1] = header + msg
 
     return messages

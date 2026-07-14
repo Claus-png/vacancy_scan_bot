@@ -1,9 +1,3 @@
-"""
-Хранилище обработанных сообщений (SQLite).
-
-Защита от повторной обработки: пара (channel_id, message_id) — первичный
-ключ. Повторный вызов mark_processed просто перезаписывает статус/категорию.
-"""
 from __future__ import annotations
 
 import datetime

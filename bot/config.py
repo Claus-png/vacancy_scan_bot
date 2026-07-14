@@ -1,9 +1,4 @@
-"""
-Конфигурация бота.
 
-Все секреты и параметры берутся из переменных окружения (.env).
-Ничего не хардкодится в коде, ничего не логируется.
-"""
 from __future__ import annotations
 
 import os
@@ -30,29 +25,21 @@ def _env_path(name: str, default: str) -> Path:
     return path
 
 
-# --- Telegram (userbot) ---
+# --- Telegram (userbot — только чтение диалогов) ---
 TG_API_ID: int = _env_int("TG_API_ID", "0")
 TG_API_HASH: str = os.getenv("TG_API_HASH", "")
 TG_PHONE: str = os.getenv("TG_PHONE", "")
 TG_SESSION_PATH: Path = _env_path("TG_SESSION_PATH", "session/userbot")
 
-# --- Получатели результатов (жёстко ограничено) ---
-# ID используются для идентификации/исключения из сканирования.
-# username — для надёжного резолва entity (Telethon не может отправить
-# сообщение по "голому" user_id, если сущность ещё не закэширована, а
-# username резолвится через Telegram напрямую даже без предыдущих чатов).
+# --- Telegram Bot API (отправка дайджестов через aiogram) ---
+BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
+
+# --- Получатели результатов ---
+# Только числовые ID — aiogram шлёт по user_id напрямую через Bot API,
+# без проблем с entity resolution.
 RECIPIENT_1_ID: int = _env_int("RECIPIENT_1_ID", "7594226385")
 RECIPIENT_2_ID: int = _env_int("RECIPIENT_2_ID", "8233869344")
-RECIPIENT_1_USERNAME: str = os.getenv("RECIPIENT_1_USERNAME", "ethon_mils")
-RECIPIENT_2_USERNAME: str = os.getenv("RECIPIENT_2_USERNAME", "teddy_ga")
-
 RECIPIENTS: list[int] = [RECIPIENT_1_ID, RECIPIENT_2_ID]
-
-# (id, username) пары — username используется как основной способ резолва.
-RECIPIENT_TARGETS: list[tuple[int, str]] = [
-    (RECIPIENT_1_ID, RECIPIENT_1_USERNAME),
-    (RECIPIENT_2_ID, RECIPIENT_2_USERNAME),
-]
 
 # --- Исключённые из сканирования пользователи (свои/служебные аккаунты) ---
 EXCLUDED_USER_IDS: set[int] = {RECIPIENT_1_ID, RECIPIENT_2_ID}

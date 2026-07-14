@@ -1,6 +1,3 @@
-"""
-AI-классификация: каскад моделей OpenRouter с fallback на локальные Ollama (Асинхронная версия).
-"""
 from __future__ import annotations
 
 import json
@@ -143,7 +140,7 @@ def _validate_result(data: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]
     return data
 
 
-async def _call_openrouter(client: httpx.AsyncClient, model: str, text: str, channel_title: str) -> Optional[dict[str, Any]]:
+def _call_openrouter(model: str, text: str, channel_title: str) -> Optional[dict[str, Any]]:
     if not config.OPENROUTER_API_KEY:
         logger.warning("OPENROUTER_API_KEY не задан — пропускаем модель %s", model)
         return None
@@ -162,8 +159,7 @@ async def _call_openrouter(client: httpx.AsyncClient, model: str, text: str, cha
     }
 
     try:
-        # Используем асинхронный await-вызов
-        resp = await client.post(
+        resp = httpx.post(
             config.OPENROUTER_URL,
             headers=headers,
             json=payload,
@@ -200,7 +196,7 @@ async def _call_openrouter(client: httpx.AsyncClient, model: str, text: str, cha
     return _validate_result(_extract_json(content))
 
 
-async def _call_ollama(client: httpx.AsyncClient, model: str, text: str, channel_title: str) -> Optional[dict[str, Any]]:
+def _call_ollama(model: str, text: str, channel_title: str) -> Optional[dict[str, Any]]:
     payload = {
         "model": model,
         "messages": [
@@ -211,8 +207,8 @@ async def _call_ollama(client: httpx.AsyncClient, model: str, text: str, channel
     }
 
     try:
-        # Используем асинхронный await-вызов без таймаута
-        resp = await client.post(config.OLLAMA_URL, json=payload, timeout=None)
+        # Без таймаута — Ollama локальная.
+        resp = httpx.post(config.OLLAMA_URL, json=payload, timeout=None)
     except httpx.RequestError as exc:
         logger.error("Ollama (%s) недоступна: %s", model, exc)
         return None
@@ -231,25 +227,26 @@ async def _call_ollama(client: httpx.AsyncClient, model: str, text: str, channel
     return _validate_result(_extract_json(content))
 
 
-async def classify_message(text: str, channel_title: str) -> Optional[dict[str, Any]]:
+def classify_message(text: str, channel_title: str) -> Optional[dict[str, Any]]:
     """
     Прогоняет текст через каскад моделей OpenRouter, при полном провале — Ollama.
-    """
-    # Создаем единую асинхронную сессию на один проход классификации
-    async with httpx.AsyncClient() as client:
-        for model in config.OPENROUTER_MODELS:
-            logger.info("Классификация: пробуем OpenRouter %s", model)
-            result = await _call_openrouter(client, model, text, channel_title)
-            if result is not None:
-                return result
-            logger.info("Модель %s не дала результат, переходим к следующей", model)
 
-        for model in config.OLLAMA_MODELS:
-            logger.info("OpenRouter недоступен, fallback на Ollama (%s)", model)
-            result = await _call_ollama(client, model, text, channel_title)
-            if result is not None:
-                return result
-            logger.info("Ollama-модель %s не дала результат, переходим к следующей", model)
+    Возвращает словарь с полями is_vacancy/category/confidence/reason/role/summary,
+    либо None, если все модели (включая Ollama) не дали валидный результат.
+    """
+    for model in config.OPENROUTER_MODELS:
+        logger.info("Классификация: пробуем OpenRouter %s", model)
+        result = _call_openrouter(model, text, channel_title)
+        if result is not None:
+            return result
+        logger.info("Модель %s не дала результат, переходим к следующей", model)
+
+    for model in config.OLLAMA_MODELS:
+        logger.info("OpenRouter недоступен, fallback на Ollama (%s)", model)
+        result = _call_ollama(model, text, channel_title)
+        if result is not None:
+            return result
+        logger.info("Ollama-модель %s не дала результат, переходим к следующей", model)
 
     logger.error("Полный провал классификации (все модели OpenRouter + Ollama)")
     return None
